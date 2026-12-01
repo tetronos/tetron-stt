@@ -5,6 +5,7 @@
 //! `tetron-stt toggle` / `tetron-stt mode` drives it from anywhere.
 
 use crate::engine::{Engine, Event, Input, Mode, Opts, State};
+use crate::models::{self, Progress};
 use crate::output;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event as TEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
@@ -16,7 +17,9 @@ use crossterm::{cursor, execute, queue};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -64,9 +67,52 @@ pub fn signal_running(sig: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// Phase of one model in an in-app download.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Missing,
+    Waiting,
+    Downloading,
+    Verifying,
+    Unpacking,
+    Installed,
+}
+
+/// An in-app download running on its own thread ([`models::fetch`]).
+struct Dl {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<Progress, String>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Dl {
+    fn start(dir: PathBuf) -> Dl {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            let r = models::fetch(&dir, &c, |p| {
+                let _ = tx.send(Ok(p));
+            });
+            if let Err(e) = r {
+                let _ = tx.send(Err(e));
+            }
+        });
+        Dl { cancel, rx, thread: Some(thread) }
+    }
+    /// Stop curl and wait for the thread; the partial archive stays for resume.
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Toggle,
+    Download,
     Mode,
     Output,
     Copy,
@@ -87,15 +133,24 @@ struct Button {
 /// least needed buttons go (Clear, Copy last, Output); keys still work.
 fn buttons(ui: &Ui, w: u16, h: u16) -> Vec<Button> {
     let toggle = if ui.state == State::Listening { "■ Stop" } else { "● Start" };
+    let gb = models::total_bytes() as f64 / 1e9;
+    let (first, first_short) = match (ui.models_ok, ui.dl.is_some()) {
+        (true, _) => ((Action::Toggle, format!(" {toggle} [space] ")), (Action::Toggle, format!(" {toggle} "))),
+        (false, false) => (
+            (Action::Download, format!(" ⤓ Download models {gb:.2} GB [d] ")),
+            (Action::Download, " ⤓ Download ".to_string()),
+        ),
+        (false, true) => ((Action::Download, " Cancel download [d] ".to_string()), (Action::Download, " Cancel ".to_string())),
+    };
     let full = [
-        (Action::Toggle, format!(" {toggle} [space] ")),
+        first,
         (Action::Mode, format!(" Mode: {} [m] ", ui.mode.as_str())),
         (Action::Output, format!(" Output: {} [o] ", ui.out.short())),
         (Action::Copy, " Copy last [c] ".to_string()),
         (Action::Clear, " Clear [x] ".to_string()),
     ];
     let short = [
-        (Action::Toggle, format!(" {toggle} ")),
+        first_short,
         (Action::Mode, format!(" {} ", ui.mode.as_str())),
         (Action::Output, format!(" {} ", ui.out.short())),
         (Action::Copy, " Copy ".to_string()),
@@ -108,8 +163,8 @@ fn buttons(ui: &Ui, w: u16, h: u16) -> Vec<Button> {
     } else {
         (short.to_vec(), " Quit ")
     };
-    // drop from the end (Clear, Copy, Output) until the row fits; Toggle and
-    // Mode stay as long as there is any room
+    // drop from the end (Clear, Copy, Output) until the row fits; the first
+    // button (Start/Stop or Download) and Mode stay as long as there is any room
     while set.len() > 2 && row_len(&set, quit) > w {
         set.pop();
     }
@@ -140,9 +195,28 @@ impl Ui {
     fn apply(&mut self, a: Action, tx: &Sender<Input>) -> bool {
         match a {
             Action::Quit => return true,
+            Action::Toggle if !self.models_ok => {
+                self.status = "speech models are not installed: press d to download them".into();
+            }
             Action::Toggle => {
                 let _ = tx.send(Input::Toggle);
             }
+            Action::Download if self.models_ok => {}
+            Action::Download => match &mut self.dl {
+                Some(d) => {
+                    d.stop();
+                    self.dl = None;
+                    self.reset_rows();
+                    self.status = "download cancelled; d resumes it".into();
+                }
+                None => {
+                    self.dl = Some(Dl::start(self.models_dir.clone()));
+                    for r in self.rows.iter_mut().filter(|r| r.0 != Phase::Installed) {
+                        r.0 = Phase::Waiting;
+                    }
+                    self.status = format!("downloading into {}", self.models_dir.display());
+                }
+            },
             Action::Mode => {
                 let _ = tx.send(Input::Mode(None));
             }
@@ -177,6 +251,108 @@ struct Ui {
     own_win: Option<String>,
     /// Button under a mouse press, drawn pressed until release.
     pressed: Option<Action>,
+    models_dir: PathBuf,
+    models_ok: bool,
+    /// Per model (in [`models::MODELS`] order): phase and bytes so far.
+    rows: Vec<(Phase, u64)>,
+    dl: Option<Dl>,
+}
+
+impl Ui {
+    fn reset_rows(&mut self) {
+        let dir = &self.models_dir;
+        self.rows = models::MODELS
+            .iter()
+            .map(|m| if models::installed(dir, m) { (Phase::Installed, 0) } else { (Phase::Missing, models::partial_bytes(dir, m)) })
+            .collect();
+    }
+
+    /// Take the download thread's messages; true when anything changed.
+    fn poll_dl(&mut self) -> bool {
+        let Some(d) = &self.dl else { return false };
+        let msgs: Vec<_> = d.rx.try_iter().collect();
+        if msgs.is_empty() {
+            return false;
+        }
+        for msg in msgs {
+            match msg {
+                Ok(Progress::Done) => {
+                    if let Some(mut d) = self.dl.take() {
+                        d.stop();
+                    }
+                    self.models_ok = models::all_installed(&self.models_dir);
+                    self.reset_rows();
+                    self.status = if self.models_ok {
+                        "models installed: press space to start".into()
+                    } else {
+                        "download finished but models are still missing".into()
+                    };
+                }
+                Ok(p) => self.progress(&p),
+                Err(e) => {
+                    if let Some(mut d) = self.dl.take() {
+                        d.stop();
+                    }
+                    self.reset_rows();
+                    self.status = format!("error: {e}");
+                }
+            }
+        }
+        true
+    }
+
+    fn progress(&mut self, p: &Progress) {
+        let (name, phase, bytes) = match *p {
+            Progress::Url { model, .. } => (model, Phase::Downloading, None),
+            Progress::Bytes { model, bytes, .. } => (model, Phase::Downloading, Some(bytes)),
+            Progress::Verify(m) => (m, Phase::Verifying, None),
+            Progress::Unpack(m) => (m, Phase::Unpacking, None),
+            Progress::Installed(m) => (m, Phase::Installed, None),
+            Progress::Done => return,
+        };
+        if let Some(i) = models::MODELS.iter().position(|m| m.name == name) {
+            self.rows[i].0 = phase;
+            if let Some(b) = bytes {
+                self.rows[i].1 = b;
+            }
+        }
+    }
+
+    /// The models panel shown instead of history while models are missing.
+    fn model_lines(&self, w: usize) -> Vec<(String, Color)> {
+        let gb = models::total_bytes() as f64 / 1e9;
+        let mut v = vec![
+            (format!("Speech models are not installed (needed once, {gb:.2} GB)."), Color::White),
+            ("From the sherpa-onnx releases on GitHub, sha256 checked.".into(), Color::DarkGrey),
+            (format!("Into: {}", self.models_dir.display()), Color::DarkGrey),
+            ("Press d or click Download. A cancelled or cut download resumes where it stopped.".into(), Color::DarkGrey),
+            (String::new(), Color::Reset),
+        ];
+        for (m, &(phase, bytes)) in models::MODELS.iter().zip(&self.rows) {
+            let mb = |b: u64| b / 1_000_000;
+            let (what, color) = match phase {
+                Phase::Missing if bytes > 0 => (format!("{} / {} MB, paused", mb(bytes), mb(m.bytes)), Color::DarkGrey),
+                Phase::Missing => ("missing".to_string(), Color::DarkGrey),
+                Phase::Waiting => ("waiting".to_string(), Color::DarkGrey),
+                Phase::Downloading => (format!("{} / {} MB", mb(bytes), mb(m.bytes)), Color::Cyan),
+                Phase::Verifying => ("verifying".to_string(), Color::DarkYellow),
+                Phase::Unpacking => ("unpacking".to_string(), Color::DarkYellow),
+                Phase::Installed => ("installed".to_string(), Color::Green),
+            };
+            let done = match phase {
+                Phase::Downloading | Phase::Missing => bytes.min(m.bytes) as f64 / m.bytes as f64,
+                Phase::Verifying | Phase::Unpacking | Phase::Installed => 1.0,
+                _ => 0.0,
+            };
+            let head = format!("{:5}  ", m.role);
+            let tail = format!("  {what}");
+            let bar_w = w.saturating_sub(head.len() + tail.chars().count() + 2).min(40);
+            let fill = (done * bar_w as f64).round() as usize;
+            v.push((format!("{head}[{}{}]{tail}", "█".repeat(fill), "░".repeat(bar_w - fill)), color));
+            v.push((format!("       {}", m.name), Color::DarkGrey));
+        }
+        v
+    }
 }
 
 fn wrap(s: &str, w: usize) -> Vec<String> {
@@ -197,6 +373,8 @@ impl Ui {
             State::Listening => (" ● LISTENING ", Color::Red),
             State::Loading => (" LOADING ", Color::DarkYellow),
             State::Finishing => (" FINISHING ", Color::DarkYellow),
+            State::Idle if self.dl.is_some() => (" DOWNLOADING ", Color::DarkYellow),
+            State::Idle if !self.models_ok => (" NO MODELS ", Color::DarkYellow),
             State::Idle => (" ○ off ", Color::DarkGrey),
         };
         queue!(
@@ -216,6 +394,7 @@ impl Ui {
             let (fg, bg) = match b.action {
                 Action::Toggle if self.state == State::Listening => (Color::White, Color::Red),
                 Action::Toggle => (Color::Black, Color::Green),
+                Action::Download if self.dl.is_none() => (Color::Black, Color::Yellow),
                 _ => (Color::White, Color::DarkGrey),
             };
             queue!(o, cursor::MoveTo(b.x, b.y), SetForegroundColor(fg), SetBackgroundColor(bg))?;
@@ -246,7 +425,12 @@ impl Ui {
         for (i, l) in hl.iter().enumerate() {
             queue!(o, cursor::MoveTo(0, (2 + i) as u16), Print(l))?;
         }
-        if self.history.is_empty() && room > 2 {
+        if !self.models_ok && self.history.is_empty() {
+            let lines = self.model_lines(w).into_iter().flat_map(|(l, c)| wrap(&l, w).into_iter().map(move |l| (l, c)));
+            for (i, (l, c)) in lines.take(room).enumerate() {
+                queue!(o, cursor::MoveTo(0, (2 + i) as u16), SetForegroundColor(c), Print(l), ResetColor)?;
+            }
+        } else if self.history.is_empty() && room > 2 {
             let hint = if self.typer != output::Typer::None {
                 "Start, then focus the target window: text is typed there. Global hotkey: tetron-stt toggle / tetron-stt mode"
             } else {
@@ -286,6 +470,7 @@ impl Ui {
 
 pub fn run(o: Opts, autostart: bool) -> Result<(), String> {
     let how = output::typer();
+    let models_ok = models::all_installed(&o.models_dir);
     let mut ui = Ui {
         state: State::Idle,
         mode: o.mode,
@@ -296,7 +481,12 @@ pub fn run(o: Opts, autostart: bool) -> Result<(), String> {
         typer: how,
         own_win: if how == output::Typer::X11 { output::own_window() } else { None },
         pressed: None,
+        models_dir: o.models_dir.clone(),
+        models_ok,
+        rows: Vec::new(),
+        dl: None,
     };
+    ui.reset_rows();
     let (etx, erx) = std::sync::mpsc::channel();
     let tx = Engine::spawn(o, etx);
     let usr1 = Arc::new(AtomicBool::new(false));
@@ -313,7 +503,7 @@ pub fn run(o: Opts, autostart: bool) -> Result<(), String> {
             output::type_text(how, &t, enter);
         }
     });
-    if autostart {
+    if autostart && models_ok {
         let _ = tx.send(Input::Start);
     }
 
@@ -336,6 +526,7 @@ pub fn run(o: Opts, autostart: bool) -> Result<(), String> {
                             KeyCode::Char('q') | KeyCode::Esc => Some(Action::Quit),
                             KeyCode::Char(' ') | KeyCode::Enter => Some(Action::Toggle),
                             KeyCode::Char('m') => Some(Action::Mode),
+                            KeyCode::Char('d') => Some(Action::Download),
                             KeyCode::Char('o') => Some(Action::Output),
                             KeyCode::Char('c') => Some(Action::Copy),
                             KeyCode::Char('x') => Some(Action::Clear),
@@ -376,8 +567,10 @@ pub fn run(o: Opts, autostart: bool) -> Result<(), String> {
                 }
             }
             if usr1.swap(false, Ordering::Relaxed) {
-                let _ = tx.send(Input::Toggle);
+                ui.apply(Action::Toggle, &tx);
+                dirty = true;
             }
+            dirty |= ui.poll_dl();
             if usr2.swap(false, Ordering::Relaxed) {
                 let _ = tx.send(Input::Mode(None));
             }
@@ -405,6 +598,9 @@ pub fn run(o: Opts, autostart: bool) -> Result<(), String> {
         }
         Ok(())
     })();
+    if let Some(mut d) = ui.dl.take() {
+        d.stop();
+    }
     let _ = tx.send(Input::Quit);
     if ui.typer == output::Typer::TetronWm {
         output::report_state("idle", ui.mode.as_str());
@@ -435,7 +631,43 @@ mod tests {
             typer: output::Typer::None,
             own_win: None,
             pressed: None,
+            models_dir: PathBuf::from("/nonexistent"),
+            models_ok: true,
+            rows: vec![(Phase::Missing, 0); models::MODELS.len()],
+            dl: None,
         }
+    }
+
+    #[test]
+    fn download_button_replaces_start_while_models_are_missing() {
+        let mut u = ui();
+        u.models_ok = false;
+        for w in [20u16, 40, 80, 120] {
+            let bs = buttons(&u, w, 20);
+            assert_eq!(bs[0].action, Action::Download, "width {w}");
+            assert!(bs.iter().all(|b| b.action != Action::Toggle), "width {w}");
+            assert_eq!(hit(&u, w, 20, bs[0].x, 19), Some(Action::Download));
+        }
+        // space never starts a download (nor the engine) without models
+        let (tx, rx) = std::sync::mpsc::channel();
+        u.apply(Action::Toggle, &tx);
+        assert!(u.dl.is_none() && rx.try_recv().is_err());
+        assert!(u.status.contains("press d"));
+    }
+
+    #[test]
+    fn progress_moves_rows_and_bar() {
+        let mut u = ui();
+        u.models_ok = false;
+        let m = &models::MODELS[0];
+        u.progress(&Progress::Bytes { model: m.name, bytes: m.bytes / 2, total: m.bytes });
+        assert_eq!(u.rows[0], (Phase::Downloading, m.bytes / 2));
+        let line = &u.model_lines(80)[5].0;
+        let (full, empty) = (line.matches('█').count(), line.matches('░').count());
+        assert!(full > 0 && full.abs_diff(empty) <= 1, "{line}");
+        u.progress(&Progress::Installed(m.name));
+        assert_eq!(u.rows[0].0, Phase::Installed);
+        assert!(u.model_lines(80)[5].0.contains("installed"));
     }
 
     #[test]

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.15.3]
+
+- TUI downloads the models itself: with models missing it shows a models panel (size, source, target directory, one progress bar per model with downloading, verifying, unpacking, installed) and a Download button (`d`) in place of Start, so tetron-stt works as an independent app without tetron-wm. The button turns into Cancel while downloading; a cancelled or cut download keeps its partial archive, shows it as paused and resumes on the next Download. Space without models only points at `d`, it never downloads.
+- `models download` and the TUI share one download routine; the `--json` lines tetron-wm reads are unchanged. A failed curl now reports its error text.
+
 ## [0.15.2]
 
 - The TUI is tetron-wm's dictation engine: inside tetron-wm it reports its state (`tetron-wm dictation-state`) so the tray mic follows it; tetron-wm opens and toggles it.

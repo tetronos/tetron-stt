@@ -38,6 +38,8 @@ tetron-stt models download   # ~0.96 GB, once, resumable, sha256 checked
 tetron-stt doctor
 ```
 
+Or start the TUI (`tetron-stt`): without models it shows a Download button (`d`) with a progress bar per model, Cancel while it runs, and a cancelled download resumes where it stopped.
+
 On Debian, Ubuntu and TetronOS the release also has a `.deb` (amd64, arm64), and the tetronos apt repository carries it once listed there. It holds the binary only, no models: run `tetron-stt models download` after installing, or use a system directory (below).
 
 ```sh

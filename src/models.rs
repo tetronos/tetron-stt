@@ -1,12 +1,13 @@
 //! Model catalog, location, status and download.
 //!
 //! Models are never fetched implicitly: only `tetron-stt models download`
-//! touches the network. Archives come from the sherpa-onnx GitHub releases,
+//! or the TUI's Download button (an explicit click or key) touch the network. Archives come from the sherpa-onnx GitHub releases,
 //! download into `<models>/.download/` (resumable with curl -C -), are checked
 //! against the pinned sha256, unpacked with tar, then the archive is removed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const BASE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
@@ -95,11 +96,39 @@ pub fn status(json: bool) {
     }
 }
 
-fn emit(json: bool, v: serde_json::Value, human: String) {
-    if json {
-        println!("{v}");
-    } else {
-        eprintln!("{human}");
+/// One step of [`fetch`], for the CLI (text or JSON lines) and the TUI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Progress {
+    Url { model: &'static str, url: String },
+    Bytes { model: &'static str, bytes: u64, total: u64 },
+    Verify(&'static str),
+    Unpack(&'static str),
+    Installed(&'static str),
+    Done,
+}
+
+impl Progress {
+    /// The JSON line `models download --json` prints (read by tetron-wm).
+    pub fn json(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Progress::Url { model, url } => json!({"model": model, "url": url}),
+            Progress::Bytes { model, bytes, total } => json!({"model": model, "bytes": bytes, "total": total}),
+            Progress::Verify(m) => json!({"model": m, "verify": true}),
+            Progress::Unpack(m) => json!({"model": m, "unpack": true}),
+            Progress::Installed(m) => json!({"installed": m}),
+            Progress::Done => json!({"done": true}),
+        }
+    }
+    pub fn human(&self) -> String {
+        match self {
+            Progress::Url { url, .. } => format!("downloading {url}"),
+            Progress::Bytes { bytes, total, .. } => format!("  {} / {} MB", bytes / 1_000_000, total / 1_000_000),
+            Progress::Verify(m) => format!("verifying {m}"),
+            Progress::Unpack(m) => format!("unpacking {m}"),
+            Progress::Installed(m) => format!("{m}: installed"),
+            Progress::Done => "all models installed".into(),
+        }
     }
 }
 
@@ -120,67 +149,99 @@ fn size(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
-/// Download, verify and unpack every missing model. JSON mode prints one
-/// object per line on stdout ({"model","bytes","total"} progress, then
+/// `models download`: [`fetch`] into the models directory. JSON mode prints
+/// one object per line on stdout ({"model","bytes","total"} progress, then
 /// {"installed":name} per model and {"done":true}); errors are {"error":...}.
 pub fn download(json: bool) -> Result<(), String> {
-    let dir = models_dir();
+    fetch(&models_dir(), &AtomicBool::new(false), |p| {
+        if json {
+            println!("{}", p.json());
+        } else {
+            eprintln!("{}", p.human());
+        }
+    })
+}
+
+/// Download, verify and unpack every missing model into `dir`, reporting each
+/// step to `on`. Setting `cancel` stops curl; the partial archive stays in
+/// `<dir>/.download/` and the next run resumes it.
+pub fn fetch(dir: &Path, cancel: &AtomicBool, mut on: impl FnMut(Progress)) -> Result<(), String> {
     let dl = dir.join(".download");
     std::fs::create_dir_all(&dl).map_err(|e| format!("{}: {e}", dl.display()))?;
     for m in MODELS {
-        if installed(&dir, m) {
-            emit(json, serde_json::json!({"installed": m.name}), format!("{}: already installed", m.name));
+        if installed(dir, m) {
+            on(Progress::Installed(m.name));
             continue;
         }
-        let arc = dl.join(format!("{}.tar.bz2", m.name));
+        let arc = archive(dir, m);
         if size(&arc) != m.bytes {
             let url = format!("{BASE_URL}/{}.tar.bz2", m.name);
-            emit(json, serde_json::json!({"model": m.name, "url": url}), format!("downloading {url}"));
+            on(Progress::Url { model: m.name, url: url.clone() });
             let mut child = Command::new("curl")
                 .args(["-fsSL", "--retry", "3", "-C", "-", "-o"])
                 .arg(&arc)
                 .arg(&url)
                 .stdin(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("curl: {e}"))?;
             let mut last = u64::MAX;
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("download cancelled; start it again to resume".into());
+                }
                 let done = child.try_wait().map_err(|e| e.to_string())?;
                 let b = size(&arc);
                 if b != last || done.is_some() {
                     last = b;
-                    emit(
-                        json,
-                        serde_json::json!({"model": m.name, "bytes": b, "total": m.bytes}),
-                        format!("  {} / {} MB", b / 1_000_000, m.bytes / 1_000_000),
-                    );
+                    on(Progress::Bytes { model: m.name, bytes: b, total: m.bytes });
                 }
                 if let Some(st) = done {
-                    // 33 = server does not support resume, 416 range error: start over next time
                     if !st.success() {
-                        return Err(format!("curl failed ({st}) for {url}; run again to resume"));
+                        let mut err = String::new();
+                        if let Some(mut e) = child.stderr.take() {
+                            let _ = std::io::Read::read_to_string(&mut e, &mut err);
+                        }
+                        let err = err.trim();
+                        let why = if err.is_empty() { st.to_string() } else { format!("{st}: {err}") };
+                        return Err(format!("curl failed ({why}) for {url}; run again to resume"));
                     }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
-        emit(json, serde_json::json!({"model": m.name, "verify": true}), format!("verifying {}", m.name));
+        on(Progress::Verify(m.name));
         let sum = sha256(&arc)?;
         if sum != m.sha256 {
             let _ = std::fs::remove_file(&arc);
             return Err(format!("{}: sha256 mismatch (got {sum}), archive removed; run again", m.name));
         }
-        emit(json, serde_json::json!({"model": m.name, "unpack": true}), format!("unpacking {}", m.name));
-        let st = Command::new("tar").arg("xjf").arg(&arc).arg("-C").arg(&dir).status().map_err(|e| format!("tar: {e}"))?;
-        if !st.success() || !installed(&dir, m) {
+        on(Progress::Unpack(m.name));
+        let st = Command::new("tar").arg("xjf").arg(&arc).arg("-C").arg(dir).status().map_err(|e| format!("tar: {e}"))?;
+        if !st.success() || !installed(dir, m) {
             return Err(format!("{}: unpack failed", m.name));
         }
         let _ = std::fs::remove_file(&arc);
-        emit(json, serde_json::json!({"installed": m.name}), format!("{}: installed", m.name));
+        on(Progress::Installed(m.name));
     }
-    emit(json, serde_json::json!({"done": true}), "all models installed".into());
+    on(Progress::Done);
     Ok(())
+}
+
+/// Bytes of a model's archive already in `<dir>/.download/` (resume point).
+pub fn partial_bytes(dir: &Path, m: &Model) -> u64 {
+    size(&archive(dir, m))
+}
+
+fn archive(dir: &Path, m: &Model) -> PathBuf {
+    dir.join(".download").join(format!("{}.tar.bz2", m.name))
+}
+
+pub fn total_bytes() -> u64 {
+    MODELS.iter().map(|m| m.bytes).sum()
 }
 
 #[cfg(test)]
@@ -203,6 +264,40 @@ mod tests {
             let want = if i + 1 == MODELS.len() { base.clone() } else { user.clone() };
             assert_eq!(pick_dir(&base, user.clone()), want, "after {} model(s)", i + 1);
         }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn json_lines_keep_the_shape_tetron_wm_reads() {
+        let n = "m";
+        let cases = [
+            (Progress::Url { model: n, url: "u".into() }, r#"{"model":"m","url":"u"}"#),
+            (Progress::Bytes { model: n, bytes: 1, total: 2 }, r#"{"bytes":1,"model":"m","total":2}"#),
+            (Progress::Verify(n), r#"{"model":"m","verify":true}"#),
+            (Progress::Unpack(n), r#"{"model":"m","unpack":true}"#),
+            (Progress::Installed(n), r#"{"installed":"m"}"#),
+            (Progress::Done, r#"{"done":true}"#),
+        ];
+        for (p, want) in cases {
+            assert_eq!(p.json().to_string(), want);
+        }
+    }
+
+    #[test]
+    fn fetch_skips_installed_models_without_network() {
+        let base = std::env::temp_dir().join(format!("tetron-stt-fetch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for m in MODELS {
+            for f in FILES {
+                let p = base.join(m.name).join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, b"x").unwrap();
+            }
+        }
+        let mut seen = Vec::new();
+        fetch(&base, &AtomicBool::new(false), |p| seen.push(p)).unwrap();
+        let want: Vec<_> = MODELS.iter().map(|m| Progress::Installed(m.name)).chain([Progress::Done]).collect();
+        assert_eq!(seen, want);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
