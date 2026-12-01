@@ -14,6 +14,7 @@ tetron-stt: local speech-to-text dictation on the CPU (no GPU, no cloud)
 
 Usage:
   tetron-stt [options]            TUI: live text, toggle with space, m switches mode
+                                  (no models yet: d downloads them, with progress)
   tetron-stt serve [options]      JSON-lines provider on stdin/stdout (used by tetron-wm)
   tetron-stt toggle               toggle listening in the running TUI (bind to a global hotkey)
   tetron-stt mode                 switch segment/final in the running TUI
